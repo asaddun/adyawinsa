@@ -1,1242 +1,740 @@
-/*
- * New Script for WeMos D1 R2 with ESP 8266
- * Based on MC_Arduino v3.1.1 -- LAST USED VERSION : APIK@STMI 2 JUNI 2021
- * Capability:
- * A. Capture Data:
- *    - Temperatur pin INPUT D5 -- MAX66675/DS8126
- *    - Clamp Status pin INPUT D6
- *    - Inject Status pin INPUT D7
- * B. WebServer
- *    - To monitor Status Board
- *    - Last data
- * C. REST
- *    - return data to SERVER
- * D. OTA (Over the air) 
- *    - WIFI update
- *    - update software/firmware from network
- * E. WIFI MANAGER
- *    - setting to ACCESS POINT at first time running
- *
- * @Author: Abraham Sulaeman- 19 Mei 2022
- * Update: Muhammad Asad- 05 Mei 2026 v4.2.1
- */
+// ========================================
+// Board: ESP32 S2 Mini
+// ========================================
 
-void (*resetFunc)(void) = 0;  // declare reset function @ address 0
-
-#include <FS.h>
-#include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
-#include <ArduinoJson.h>
-#include <WiFiManager.h>
-#include <ESP8266HTTPClient.h>
-#include <ESP8266httpUpdate.h>
-// #include <WiFiClientSecureBearSSL.h>
-#include <ArduinoOTA.h>
+#include <WiFi.h>
 #include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <time.h>
+#include <string.h>
 
-#define pinClamp D6   // Clamp Process
-#define pinInject D7  // Injection Process
-#define pinLeader D1
-#define pinQc D2
-#define pinMesin D5
-#define pinMold D8
+void handleMqttMessage(char* topic, byte* payload, unsigned int length);
 
-// Custom Data Type
-enum StatusType {
-  STATUS_IDLE,
-  STATUS_RUNNING,
-  STATUS_RESTART,
-  STATUS_RESET,
-  STATUS_ERROR
+// Konfigurasi jaringan dan identitas mesin
+const char* WIFI_SSID = "";
+const char* WIFI_PASSWORD = "";
+char deviceId[33] = "MESIN-01";
+char deviceName[51] = "Mesin";
+
+// Konfigurasi MQTT mengikuti mesin_4.2.0.ino
+const char* MQTT_HOST = "192.168.3.6";
+const uint16_t MQTT_PORT = 1883;
+const char* MQTT_USER = "esp8266";
+const char* MQTT_PASSWORD = "esp8266-mqtt";
+char mqttPublishTopic[64];
+char mqttResponseTopic[64];
+const char* MQTT_BROADCAST_TOPIC = "sensor/broadcast";
+unsigned long mqttReconnectAt = 0;
+unsigned long lastPublishedCycle = 0;
+Preferences wifiPreferences;
+String configuredSsid;
+String configuredWifiPassword;
+WebServer configServer(80);
+DNSServer configDns;
+bool configPortalActive = false;
+String configPortalSsid;
+bool hasSavedWifiCredentials = false;
+bool wifiRetryAfterPortal = false;
+unsigned long configPortalStartedAt = 0;
+unsigned long wifiRetryStartedAt = 0;
+const unsigned long CONFIG_PORTAL_TIMEOUT_MS = 120000;
+const unsigned long WIFI_RETRY_TIMEOUT_MS = 15000;
+const char* CYCLE_QUEUE_PATH = "/cycles.csv";
+const uint8_t CYCLE_BATCH_SIZE = 5;
+const unsigned long CYCLE_RETRY_INTERVAL_MS = 30000;
+const unsigned long HEARTBEAT_INTERVAL_MS = 30000;
+bool cycleStorageReady = false;
+bool cycleBatchAwaitingAck = false;
+bool timeSyncStarted = false;
+bool ntpSynchronized = false;
+unsigned long lastTimeSyncAttempt = 0;
+const unsigned long NTP_RETRY_INTERVAL_MS = 15000;
+unsigned long lastHeartbeatAt = 0;
+const unsigned long ANDON_RETRY_INTERVAL_MS = 30000;
+unsigned long lastHandledCycle = 0;
+unsigned long cycleBatchId = 0;
+unsigned long nextCyclePublishAt = 0;
+uint64_t cycleAckOffset = 0;
+uint64_t cycleBatchEndOffset = 0;
+int8_t andonInFlightIndex = -1;
+
+void startConfigPortal();
+void handleConfigPage();
+void handleConfigSave();
+void maintainTimeSync();
+void loadPendingAndonEvents();
+void flushPendingAndonEvents();
+
+WiFiClient mqttNetworkClient;
+PubSubClient mqttClient(mqttNetworkClient);
+
+#define PIN_CLAMP  1
+#define PIN_INJECT 2
+#define PIN_ANDON_LEADER 37
+#define PIN_ANDON_QC 38
+#define PIN_ANDON_MAINTENANCE 39
+#define PIN_ANDON_TOOL 40
+#define ANDON_DEBOUNCE_MS 3000
+
+#define SENSOR_ACTIVE LOW
+
+// Variabel pembacaan sensor
+bool previousInjectState = HIGH;
+bool hasPreviousInject = false;
+
+// Variabel perhitungan waktu
+unsigned long previousInjectTime = 0;
+int cycleTime = 0;
+
+struct AndonInput {
+  uint8_t pin;
+  const char* action;
+  bool stableState;
+  bool lastRawState;
+  unsigned long rawChangedAt;
+  bool pending;
+  bool pendingButton;
+  uint32_t pendingTime;
+  unsigned long lastPublishAttempt;
 };
 
-enum AndonType {
-  ANDON_LEADER,
-  ANDON_QC,
-  ANDON_MAINTENANCE,
-  ANDON_TOOL
+AndonInput andonInputs[] = {
+  {PIN_ANDON_LEADER, "AL", LOW, LOW, 0, false, false, 0, 0},
+  {PIN_ANDON_QC, "AQ", LOW, LOW, 0, false, false, 0, 0},
+  {PIN_ANDON_MAINTENANCE, "AM", LOW, LOW, 0, false, false, 0, 0},
+  {PIN_ANDON_TOOL, "AT", LOW, LOW, 0, false, false, 0, 0}
 };
 
-enum RequestType {
-  REQ_NEW,
-  REQ_SHOOT_FILE,
-  REQ_ANDON_FILE
-};
+// ========================================
+// SETUP
+// ========================================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  pinMode(PIN_CLAMP, INPUT_PULLUP);
+  pinMode(PIN_INJECT, INPUT_PULLUP);
+  for (AndonInput& input : andonInputs) {
+    pinMode(input.pin, INPUT);
+    input.stableState = digitalRead(input.pin);
+    input.lastRawState = input.stableState;
+  }
+  pinMode(15, OUTPUT);
 
-// DECLARE VARIABLE
-const char* versionUrl = "https://apik.adyawinsa.com/smsd/api/update-arduino/version.txt";
-const char* firmwareUrl = "https://apik.adyawinsa.com/smsd/api/update-arduino/firmware.bin";
-String versionNum = "4.2.0"; // System Version
-bool laststateInject = LOW, laststateClamp = LOW, stateClamp = LOW, stateInject = LOW;  // previous state of the button
-unsigned long timenow;
-unsigned long cycleTime;
-unsigned long lastClamp;
-unsigned long lastInject;
-int staCla, staInj = 0, shoot;
-unsigned long runtime;
-int run_second, run_minute, run_hour, run_day;
-int c_day, c_month, c_year;
-bool wifiConnected = true, sendData = false, needResponse = false;
-char deviceId[10], deviceName[50];
-char subTopic[36], broadcastTopic[20], pubTopic[36], mqttUser[10], mqttPassword[20];
-bool shouldSaveConfig = false, readConfig = false;
-String ipAddress;
-bool wiFiConnected = true, mqttConnected = false, savingDataToFile = false;
-unsigned long wifiMillis, wifiDownSecond, wifiDownMinute, MqttMillis;
-unsigned long unixTime, startTime, startIdle;
-int timeToIdle = 5 * 60;
-StatusType deviceStatus = STATUS_IDLE;
-const char* statusText[] = {
-  "idle",
-  "running",
-  "restarting",
-  "resetting",
-  "error"
-};
-struct tm timeinfo;
-const int timeZone = 7 * 3600;
-unsigned long previousCheckSeconds, previousStatusSeconds;
-bool is_update = false;
-bool stateLeader = 0, laststateLeader = 0;
-bool stateQc = 0, laststateQc = 0;
-bool stateMesin = 0, laststateMesin = 0;
-bool stateMold = 0, laststateMold = 0;
-String buttonAction;
-AndonType andonType = ANDON_LEADER;
-const char* andonAction[] = {
-  "AL",
-  "AQ",
-  "AM",
-  "AT"
-};
-bool buttonValue = 0, sendAndon = 0;
-unsigned long previousButtonMillis;
-unsigned long leaderLastDebounce = 0, qcLastDebounce = 0, mesinLastDebounce = 0, moldLastDebounce = 0;
-unsigned long previousBlink = 0;
-bool ledState;
-uint8_t counterLeader, counterQc, counterMesin, counterMold;
-struct Request {
-  unsigned long id;
-  String payload;
-  unsigned long timeSent;
-  bool waiting;
-  RequestType type;
-};
-const uint8_t MAX_REQUESTS = 10;
-const int REQUEST_TIMEOUT = 5000;
+  Serial.println();
+  digitalWrite(15, LOW);
 
-// OBJECTS
-WiFiManager wifiManager;
-WiFiManagerParameter customDeviceId("deviceId", "Device Id", deviceId, 10);
-WiFiManagerParameter customDeviceName("deviceName", "Device Name", deviceName, 50);
-ESP8266WebServer server(80);
-// BearSSL::WiFiClientSecure client;
-WiFiClient client;
-PubSubClient mqttClient(client);
-Request requests[MAX_REQUESTS];
+  wifiPreferences.begin("wifi-config", false);
 
-// =========== MQTT ===========
-void callback(char* topic, byte* payload, unsigned int length) {
-  StaticJsonDocument<256> doc;
-  DeserializationError error = deserializeJson(doc, payload, length);
-  if (error) {
-    Serial.println("Gagal parsing JSON");
-    return;
+  bool filesystemWasInitialized = wifiPreferences.getBool("fsReady", false);
+  cycleStorageReady = LittleFS.begin(false);
+  if (!cycleStorageReady && !filesystemWasInitialized) {
+    Serial.println("[FS] Format LittleFS pertama kali...");
+    cycleStorageReady = LittleFS.format() && LittleFS.begin(false);
+  }
+  if (cycleStorageReady) {
+    wifiPreferences.putBool("fsReady", true);
+    Serial.println("[FS] LittleFS siap");
+  } else {
+    Serial.println("[FS] Gagal membuka LittleFS; data siklus tidak dapat disimpan");
   }
 
-  const char* actionMessage = doc["action"];
-  const char* valueMessage = doc["value"];
+  configuredSsid = wifiPreferences.getString("ssid", WIFI_SSID);
+  configuredWifiPassword = wifiPreferences.getString("password", WIFI_PASSWORD);
+  hasSavedWifiCredentials = configuredSsid.length() > 0;
+  String storedDeviceId = wifiPreferences.getString("deviceId", deviceId);
+  storedDeviceId.trim();
+  if (storedDeviceId.length() > 0 && storedDeviceId.length() < sizeof(deviceId)) {
+    storedDeviceId.toCharArray(deviceId, sizeof(deviceId));
+  }
+  String storedDeviceName = wifiPreferences.getString("deviceName", deviceName);
+  storedDeviceName.trim();
+  if (storedDeviceName.length() > 0 && storedDeviceName.length() < sizeof(deviceName)) {
+    storedDeviceName.toCharArray(deviceName, sizeof(deviceName));
+  }
+  cycleAckOffset = wifiPreferences.getULong64("cycleAck", 0);
+  if (!LittleFS.exists(CYCLE_QUEUE_PATH) && cycleAckOffset > 0) {
+    cycleAckOffset = 0;
+    wifiPreferences.putULong64("cycleAck", 0);
+  }
+  loadPendingAndonEvents();
 
-  if (strcmp(actionMessage, "power") == 0){
-    if (strcmp(valueMessage, "restart") == 0) {
-      deviceStatus = STATUS_RESTART;
-      sendStatusData();
-      delay(1000);
-      ESP.restart();
-    } else if (strcmp(valueMessage, "reset") == 0) {
-      deviceStatus = STATUS_RESET;
-      sendStatusData();
-      delay(1000);
-      wifiManager.resetSettings();
-      ESP.restart();
+  snprintf(mqttPublishTopic, sizeof(mqttPublishTopic), "sensor/injection/%s/request", deviceId);
+  snprintf(mqttResponseTopic, sizeof(mqttResponseTopic), "sensor/injection/%s/response", deviceId);
+  mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+  mqttClient.setBufferSize(1536);
+  mqttClient.setCallback(handleMqttMessage);
+
+  if (configuredSsid.length() > 0) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(configuredSsid.c_str(), configuredWifiPassword.c_str());
+    Serial.print("[WiFi] Menghubungkan ke ");
+    Serial.println(configuredSsid);
+
+    unsigned long connectStartedAt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - connectStartedAt < 15000) {
+      delay(250);
     }
+  }
 
-  } else if (strcmp(actionMessage, "wifi") == 0) {
-    JsonObject wifi = doc["value"];
-    if (wifi.isNull()) {
-        Serial.println("[MQTT] WiFi config tidak valid");
-        return;
-    }
-
-    const char* ssid = wifi["ssid"];
-    const char* password = wifi["password"];
-
-    if (WiFi.SSID() == ssid) {
-      return;
-    }
-
-    if (saveWiFiConfig(ssid, password)) {
-      delay(500);
-      ESP.restart();
-    }
-
-  } else if (strcmp(actionMessage, "status") == 0) {
-    unsigned long idMessage = doc["id"];
-    bool found = false;
-
-    for (int i = 0; i < MAX_REQUESTS; i++) {
-      if (requests[i].waiting && requests[i].id == idMessage) {
-        found = true;
-        RequestType t = requests[i].type;
-
-        if (strcmp(valueMessage, "success") == 0) {
-          Serial.printf("[MQTT] Response ID %d received\n", idMessage);
-          clearRequest(idMessage);  // hapus atau tandai sudah selesai
-          if (t == REQ_SHOOT_FILE) {
-            SPIFFS.remove("/down.txt");
-            savingDataToFile = false;
-          }
-          if (t == REQ_ANDON_FILE) {
-            SPIFFS.remove("/andon.txt");
-            savingDataToFile = false;
-          }
-        } else {
-          Serial.printf("Respon NG untuk ID %d\n", idMessage);
-          // kamu bisa putuskan mau retry, simpan SPIFFS, dll
-        }
-
-        break;  // selesai, keluar dari loop
-      }
-    }
-
-    if (!found) {
-      // Serial.println("Respon tidak ditemukan di daftar request aktif!");
-    }
-  } else if (strcmp(actionMessage, "debug") == 0) {
-    if (strcmp(valueMessage, "file") == 0) {
-      bool setValue = doc["set"].as<bool>();
-      if (setValue) {
-        mqttConnected = true;
-        Serial.println("file-true");
-      } else {
-        mqttConnected = false;
-        Serial.println("file-false");
-      }
-    }
-    if (strcmp(valueMessage, "clear-file") == 0) {
-      SPIFFS.remove("/down.txt");
-      SPIFFS.remove("/andon.txt");
-      SPIFFS.remove("/wifi_config.json");
-      Serial.println("file cleared");
-    }      
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("[WiFi] Terhubung, IP: ");
+    Serial.println(WiFi.localIP());
+    maintainTimeSync();
+  } else {
+    startConfigPortal();
   }
 }
 
-void reconnectMQTT() {
-  StaticJsonDocument<256> doc;
+// ========================================
+// WIFI CONFIG PORTAL
+// ========================================
+void startConfigPortal() {
+  configPortalActive = true;
+  configPortalStartedAt = millis();
+  WiFi.mode(WIFI_AP_STA);
+  char macSuffix[7];
+  snprintf(macSuffix, sizeof(macSuffix), "%06X", static_cast<uint32_t>(ESP.getEfuseMac()) & 0xFFFFFF);
+  configPortalSsid = "ESP-";
+  configPortalSsid += macSuffix;
+  WiFi.softAP(configPortalSsid.c_str());
+  configDns.start(53, "*", WiFi.softAPIP());
 
+  configServer.on("/", HTTP_GET, handleConfigPage);
+  configServer.on("/save", HTTP_POST, handleConfigSave);
+  configServer.onNotFound(handleConfigPage);
+  configServer.begin();
+
+  Serial.println("[WiFi] Portal konfigurasi aktif");
+  Serial.print("[WiFi] Sambungkan ke access point terbuka: ");
+  Serial.println(configPortalSsid);
+  Serial.print("[WiFi] Buka http://");
+  Serial.println(WiFi.softAPIP());
+}
+
+void processWifiPortalTimeout() {
+  if (configPortalActive && hasSavedWifiCredentials &&
+      millis() - configPortalStartedAt >= CONFIG_PORTAL_TIMEOUT_MS) {
+    Serial.println("[WiFi] Portal timeout, mencoba ulang WiFi tersimpan...");
+    configDns.stop();
+    configServer.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(configuredSsid.c_str(), configuredWifiPassword.c_str());
+    configPortalActive = false;
+    wifiRetryAfterPortal = true;
+    wifiRetryStartedAt = millis();
+  }
+
+  if (wifiRetryAfterPortal) {
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.print("[WiFi] Berhasil tersambung kembali, IP: ");
+      Serial.println(WiFi.localIP());
+      wifiRetryAfterPortal = false;
+      maintainTimeSync();
+    } else if (millis() - wifiRetryStartedAt >= WIFI_RETRY_TIMEOUT_MS) {
+      Serial.println("[WiFi] WiFi masih gagal, membuka portal konfigurasi kembali...");
+      wifiRetryAfterPortal = false;
+      startConfigPortal();
+    }
+  }
+}
+
+void handleConfigPage() {
+  static const char page[] = R"HTML(
+<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Konfigurasi WiFi Mesin</title>
+<style>body{font:16px Arial,sans-serif;max-width:420px;margin:40px auto;padding:0 18px;color:#222}input,button{box-sizing:border-box;width:100%;padding:12px;margin:8px 0}button{background:#1769aa;color:white;border:0;border-radius:4px}</style>
+<h2>Konfigurasi WiFi Mesin</h2><form method="post" action="/save">
+<label>Nama WiFi (SSID)<input name="ssid" maxlength="32" required></label>
+<label>Password WiFi<input name="password" type="password" maxlength="63"></label>
+<br><hr><br>
+<label>ID Mesin<input name="deviceId" maxlength="32" required></label>
+<label>Device Name<input name="deviceName" maxlength="50" required></label>
+<button type="submit">Simpan dan sambungkan</button></form></html>
+)HTML";
+  configServer.send(200, "text/html; charset=utf-8", page);
+}
+
+void handleConfigSave() {
+  String ssid = configServer.arg("ssid");
+  String password = configServer.arg("password");
+  String newDeviceId = configServer.arg("deviceId");
+  String newDeviceName = configServer.arg("deviceName");
+  ssid.trim();
+  newDeviceId.trim();
+  newDeviceName.trim();
+  if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 63 ||
+      newDeviceId.length() == 0 || newDeviceId.length() >= sizeof(deviceId) ||
+      newDeviceName.length() == 0 || newDeviceName.length() >= sizeof(deviceName)) {
+    configServer.send(400, "text/plain; charset=utf-8", "Nama, ID mesin, SSID, atau password tidak valid.");
+    return;
+  }
+
+  wifiPreferences.putString("ssid", ssid);
+  wifiPreferences.putString("password", password);
+  wifiPreferences.putString("deviceId", newDeviceId);
+  wifiPreferences.putString("deviceName", newDeviceName);
+  configServer.send(200, "text/html; charset=utf-8",
+                    "<html><body><h2>Konfigurasi tersimpan</h2><p>Board akan restart dan menyambung ke WiFi.</p></body></html>");
+  Serial.println("[WiFi] Konfigurasi tersimpan, restart...");
+  delay(800);
+  ESP.restart();
+}
+
+// ========================================
+// MQTT
+// ========================================
+bool publishStatus(const char* value) {
+  if (!mqttClient.connected()) return false;
+
+  StaticJsonDocument<192> doc;
   doc["action"] = "status";
   doc["id"] = deviceId;
   doc["name"] = deviceName;
-  doc["value"] = "offline";
-  doc["time"] = time(nullptr);
-
-  char jsonBuffer[256];
-  size_t len = serializeJson(doc, jsonBuffer);
-
-  if (mqttClient.connected()) return;
-
-  if (millis() - MqttMillis < 5000) return;
-  MqttMillis = millis();
-
-  Serial.println("[MQTT] Reconnecting...");
-
-  // mqttClient.disconnect();
-
-  if (mqttClient.connect(deviceId, mqttUser, mqttPassword, pubTopic, 1, true, jsonBuffer)) {
-    mqttConnected = true;
-    Serial.println("[MQTT] Connected");
-    digitalWrite(LED_BUILTIN, LOW);
-
-    mqttClient.subscribe(subTopic);
-    mqttClient.subscribe(broadcastTopic);
-    Serial.print("[MQTT] Subscribed to: ");
-    Serial.println(subTopic);
-
-    sendStatusData();
-  } else {
-    mqttConnected = false;
-    Serial.print("[MQTT] Failed, rc=");
-    Serial.println(mqttClient.state());
-  } 
-}
-// =========== MQTT ===========
-
-
-// BEGIN OF WEBSERVER HANDLING PART
-void handleRoot() {
-  // URL tujuan redirect
-  String redirectUrl = "http://api.adyawinsa.com:1880/sensor?id=";
-  redirectUrl += deviceId;
-
-  // Kirim header redirect 302
-  server.sendHeader("Location", redirectUrl, true);
-  server.send(302, "text/plain", "Redirecting...");
-}
-// END OF WEBSERVER HANDLING PART
-
-bool connectFromWiFiConfig()
-{
-    File file = SPIFFS.open("/wifi_config.json", "r");
-
-    if (!file) {
-        Serial.println("[SYSTEM] wifi_config.json tidak ditemukan");
-        return false;
-    }
-
-    StaticJsonDocument<256> doc;
-    DeserializationError error = deserializeJson(doc, file);
-    file.close();
-
-    if (error) {
-        Serial.print("[SYSTEM] Gagal membaca wifi_config.json: ");
-        Serial.println(error.c_str());
-        return false;
-    }
-
-    const char* ssid = doc["ssid"];
-    const char* password = doc["password"];
-
-    if (!ssid || !password) {
-        Serial.println("[SYSTEM] SSID/password tidak valid");
-        return false;
-    }
-
-    Serial.print("[SYSTEM] Connecting to WiFi: ");
-    Serial.println(ssid);
-
-    WiFi.begin(ssid, password);
-
-    unsigned long start = millis();
-
-    while (WiFi.status() != WL_CONNECTED &&
-           millis() - start < 10000) {
-        delay(500);
-        Serial.print(".");
-    }
-
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-      return true;
-    }
-
-    Serial.println("[SYSTEM] Gagal connect dari wifi_config.json");
-    return false;
-}
-
-bool saveWiFiConfig(const String& ssid, const String& password)
-{
-    StaticJsonDocument<256> doc;
-
-    doc["ssid"] = ssid;
-    doc["password"] = password;
-
-    File file = SPIFFS.open("/wifi_config.json", "w");
-
-    if (!file) {
-        Serial.println("[SYSTEM] Gagal membuka wifi_config.json untuk ditulis");
-        return false;
-    }
-
-    if (serializeJson(doc, file) == 0) {
-        Serial.println("[SYSTEM] Gagal menulis wifi_config.json");
-        file.close();
-        return false;
-    }
-
-    file.close();
-
-    Serial.println("[SYSTEM] WiFi config berhasil disimpan");
-    return true;
-}
-
-// FUNCTION PART OF WIFIMANAGER
-void saveConfigCallback() {
-  Serial.println("Should save config");
-  shouldSaveConfig = true;
-}
-
-// void connectWifi() {
-//   wifiManager.setConfigPortalTimeout(90);
-//   if (!wifiManager.autoConnect()) {
-//     Serial.println("*wm:Failed to connect and hit timeout");
-//     delay(1000);
-//     connectWifi();
-//   } else {
-//     if (!readConfig){
-//       strcpy(deviceId, customDeviceId.getValue());
-//       strcpy(deviceName, customDeviceName.getValue());
-//     }
-//   }
-// }
-
-void connectWifi() {
-  if (SPIFFS.exists("/wifi_config.json")) {
-
-    Serial.println("[SYSTEM] wifi_config.json ditemukan");
-
-    if (connectFromWiFiConfig()) {
-      // Berhasil menggunakan config utama
-      return;
-    }
-
-    Serial.println("[SYSTEM] Config WiFi gagal, mencoba WiFiManager...");
-  }
-  else {
-    Serial.println("[SYSTEM] wifi_config.json belum ada");
-    Serial.println("[SYSTEM] Menjalankan WiFiManager...");
-  }
-
-  // Fallback / provisioning
-  wifiManager.setConfigPortalTimeout(90);
-
-  if (!wifiManager.autoConnect()) {
-    Serial.println("*wm: Failed to connect and hit timeout");
-    delay(1000);
-    connectWifi();
-    return;
-  }
-
-  Serial.println("[SYSTEM] WiFiManager berhasil terhubung");
-
-  // Simpan WiFi yang berhasil digunakan ke wifi_config.json
-  String ssid = wifiManager.getWiFiSSID();
-  String pass = wifiManager.getWiFiPass();
-
-  saveWiFiConfig(ssid, pass);
-}
-
-void setup() {
-  Serial.begin(115200);
-  delay(500);
-
-  Serial.println("");
-  Serial.println("[SYSTEM] Booting..");
-
-  Serial.println("*wm:Mounting FS...");
-  // read configuration from FS json
-  if (SPIFFS.begin()) {
-    Serial.println("*wm:Mounted file system");
-    if (SPIFFS.exists("/config.json")) {
-      // SPIFFS.remove("/config.json");
-      // file exists, reading and loading
-      Serial.println("*wm:Reading config file");
-      File configFile = SPIFFS.open("/config.json", "r");
-      if (configFile) {
-        Serial.print("*wm:Opened config file: ");
-        size_t size = configFile.size();
-        // Allocate a buffer to store contents of the file.
-        std::unique_ptr<char[]> buf(new char[size]);
-
-        configFile.readBytes(buf.get(), size);
-        DynamicJsonDocument json(512);
-        auto deserializeError = deserializeJson(json, buf.get());
-        serializeJson(json, Serial);
-        if (!deserializeError) {
-          Serial.println("\n*wm:parsed json");
-          strcpy(deviceId, json["deviceId"]);
-          strcpy(deviceName, json["deviceName"]);
-          readConfig = true;
-        } else {
-          Serial.println("*wm:Failed to load json config");
-        }
-      }
-    }
-  } else {
-    Serial.println("*wm:Failed to mount FS");
-  }
-  // end read
-
-  wifiMillis = millis();
-
-  // WIFIMANAGER SETUP
-  wifiManager.setSaveConfigCallback(saveConfigCallback);
-  wifiManager.addParameter(&customDeviceId);
-  wifiManager.addParameter(&customDeviceName);
-
-  connectWifi();
-  // wifiManager.resetSettings();
-
-  if (shouldSaveConfig) {
-    Serial.println("*wm:Saving config");
-    DynamicJsonDocument json(512);
-    json["deviceId"] = deviceId;
-    json["deviceName"] = deviceName;
-
-    // save inputted parameter to config file
-    File configFile = SPIFFS.open("/config.json", "w");
-    if (!configFile) {
-      Serial.println("*wm:Failed to open config file for writing");
-    }
-    serializeJson(json, Serial);
-    serializeJson(json, configFile);
-    configFile.close();
-
-    String ssid = wifiManager.getWiFiSSID();
-    String pass = wifiManager.getWiFiPass();
-
-    saveWiFiConfig(ssid, pass);
-    // end save
-  }
-
-  Serial.println("[SYSTEM] WiFi Connected.");
-  wifiDownSecond = (millis() - wifiMillis) / 1000;  // Wifi Downtime in second
-  wifiDownMinute = wifiDownSecond / 60;             // Wifi Downtime in minute
-  delay(100);
-  wifiMillis = 0;
-  wifiDownSecond = 0;
-  wifiDownMinute = 0;
-
-  Serial.print("[SYSTEM] Local IP: ");
-  Serial.println(WiFi.localIP());
-  ipAddress = WiFi.localIP().toString();
-
-  // WEBSERVER SETUP
-  server.on("/", handleRoot);
-  server.begin();
-
-  // NTP SETUP
-  configTime(0, 0, "pool.ntp.org");
-  Serial.print("[NTP] Waiting for NTP time sync.");
-  unixTime = time(nullptr);
-  int toRestart = 0;
-  while (unixTime < 3600) {
-    delay(1000);
-    Serial.print(".");
-    toRestart++;
-    if (toRestart == 30) {
-      ESP.restart();
-    }
-    unixTime = time(nullptr);
-  }
-  Serial.println("");
-  Serial.println("[NTP] NTP time has been synchronized");
-
-  // client.setInsecure();
-  // client.setBufferSizes(512, 512);
-
-  sprintf(subTopic, "sensor/injection/%s/response", deviceId);
-  strcpy(broadcastTopic, "sensor/broadcast");
-  sprintf(pubTopic, "sensor/injection/%s/request", deviceId);
-  strcpy(mqttUser, "esp8266");
-  strcpy(mqttPassword, "esp8266-mqtt");
-  mqttClient.setBufferSize(4096);
-  mqttClient.setServer("192.168.3.6", 1883);
-  mqttClient.setCallback(callback);
-
-  // OTA Setup
-  ArduinoOTA.setPassword("1234");
-  ArduinoOTA.onStart([]() {
-    Serial.println("Start");
-  });
-  ArduinoOTA.onEnd([]() {
-    Serial.println("\nEnd");
-  });
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    Serial.printf("Progress: %u%%\r", (progress / (total / 100)));
-  });
-  ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("Error[%u]: ", error);
-    if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
-    else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
-    else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
-    else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
-    else if (error == OTA_END_ERROR) Serial.println("End Failed");
-  });
-  ArduinoOTA.begin();
-
-  // PIN SETUP
-  pinMode(pinClamp, INPUT);
-  pinMode(pinInject, INPUT);
-  pinMode(pinLeader, INPUT);
-  pinMode(pinQc, INPUT);
-  pinMode(pinMesin, INPUT);
-  pinMode(pinMold, INPUT);
-  pinMode(LED_BUILTIN, OUTPUT);
-
-  stateClamp = digitalRead(pinClamp);
-  lastInject = millis();
-
-  startTime = time(nullptr);
-  startIdle = millis();
-
-  ipAddress = WiFi.localIP().toString();
-
-  checkFirmwareUpdate();
-
-  Serial.println("[SYSTEM] System ready");
-}
-
-// CAPTURE INJECT PROCESS
-void monitorCycleTime() {
-  stateClamp = digitalRead(pinClamp);
-
-  if (stateClamp != laststateClamp) {
-    if (stateClamp == HIGH) {  // Clamp = ON
-      lastClamp = millis();
-      staCla = 1;
-      sendData = true;
-    } else {  // Clamp = OFF
-      staCla = 0;
-      sendData = true;
-    }
-    laststateClamp = stateClamp;
-    startIdle = millis();
-  }
-
-  if (stateClamp == HIGH) {
-    stateInject = digitalRead(pinInject);
-    if (stateInject != laststateInject) {
-      if (stateInject == HIGH) {  // Inject = ON
-        staInj = 1;
-        ipAddress = WiFi.localIP().toString();
-
-        timenow = millis();
-        cycleTime = (timenow - lastInject) / 1000;
-        lastInject = timenow;
-
-        runtime += cycleTime;
-        run_second = runtime;
-        run_minute = run_second / 60;
-        run_hour = run_minute / 60;
-        run_day = run_hour / 24;
-        run_second %= 60;
-        run_minute %= 60;
-        run_hour %= 24;
-
-        // NTP get data
-        unixTime = time(nullptr);
-
-        // Checking if the Wemos is from Booting, to get cycletime from last inject before shut down
-        if (shoot == 0) {
-          File savedFile = SPIFFS.open("/last.txt", "r");
-          if (!savedFile) {
-            Serial.println("Failed to open file for writing");
-          } else {
-            String fileContent = savedFile.readString();
-            unsigned long savedLast = fileContent.toInt();  // Convert to integer
-            cycleTime = unixTime - savedLast;
-          }
-          savedFile.close();
-        } else {
-          // Save last inject's time
-          File lastFile = SPIFFS.open("/last.txt", "w");
-          if (!lastFile) {
-            Serial.println("Failed to open file for writing");
-          } else {
-            lastFile.print(unixTime);
-          }
-          lastFile.close();
-        }
-
-        needResponse = true;
-        shoot += 1;
-        sendData = true;
-        deviceStatus = STATUS_RUNNING;
-        sendStatusData();
-      } else {  // Inject = OFF
-        staInj = 0;
-        sendData = true;
-      }
-      startIdle = millis();
-    }
-    laststateInject = stateInject;
-  }
-}
-
-unsigned long getMillis() {
-  return millis();
-}
-
-void buttonAndon() {
-  // Read the state of the button
-  stateLeader = digitalRead(pinLeader);
-  stateQc = digitalRead(pinQc);
-  stateMesin = digitalRead(pinMesin);
-  stateMold = digitalRead(pinMold);
-
-  // Send data as Leader
-  if (stateLeader != laststateLeader) {
-    counterLeader++;
-    if (counterLeader == 1) {
-      leaderLastDebounce = getMillis();
-    }
-    if ((millis() - leaderLastDebounce) >= 3000) {
-      if (stateLeader == HIGH) {
-        // Serial.println("Leader 1");
-        // buttonAction = "AL";
-        buttonValue = 1;
-        // sendAndon = 1;
-      } else if (stateLeader == LOW) {
-        // Serial.println("Leader 0");
-        // buttonAction = "AL";
-        buttonValue = 0;
-      }
-      andonType = ANDON_LEADER;
-      sendAndon = 1;
-      laststateLeader = stateLeader;
-      counterLeader = 0;
-    }
-  }
-  if (stateLeader == laststateLeader) {
-    counterLeader = 0;
-  }
-
-  // Send data as QC
-  if (stateQc != laststateQc) {
-    counterQc++;
-    if (counterQc == 1) {
-      qcLastDebounce = getMillis();
-    }
-    if (millis() - qcLastDebounce >= 3000) {
-      if (stateQc == HIGH) {
-        // Serial.println("QC 1");
-        // buttonAction = "AQ";
-        buttonValue = 1;
-        // sendAndon = 1;
-      } else if (stateQc == LOW) {
-        // Serial.println("QC 0");
-        // buttonAction = "AQ";
-        buttonValue = 0;
-      }
-      andonType = ANDON_QC;
-      sendAndon = 1;
-      laststateQc = stateQc;
-      counterQc = 0;
-    }
-  }
-  if (stateQc == laststateQc) {
-    counterQc = 0;
-  }
-
-  // Send data as Mesin
-  if (stateMesin != laststateMesin) {
-    counterMesin++;
-    if (counterMesin == 1) {
-      mesinLastDebounce = getMillis();
-    }
-    if (millis() - mesinLastDebounce >= 3000) {
-      if (stateMesin == HIGH) {
-        // Serial.println("Mesin 1");
-        // buttonAction = "AM";
-        buttonValue = 1;
-        // sendAndon = 1;
-      } else if (stateMesin == LOW) {
-        // Serial.println("Mesin 0");
-        // buttonAction = "AM";
-        buttonValue = 0;
-      }
-      andonType = ANDON_MAINTENANCE;
-      sendAndon = 1;
-      laststateMesin = stateMesin;
-      counterMesin = 0;
-    }
-  }
-  if (stateMesin == laststateMesin) {
-    counterMesin = 0;
-  }
-
-  // Send data as Tool
-  if (stateMold != laststateMold) {
-    counterMold++;
-    if (counterMold == 1) {
-      moldLastDebounce = getMillis();
-    }
-    if (millis() - moldLastDebounce >= 3000) {
-      if (stateMold == HIGH) {
-        // Serial.println("Mold 1");
-        // buttonAction = "AT";
-        buttonValue = 1;
-        // sendAndon = 1;
-      } else if (stateMold == LOW) {
-        // Serial.println("Mold 0");
-        // buttonAction = "AT";
-        buttonValue = 0;
-      }
-      andonType = ANDON_TOOL;
-      sendAndon = 1;
-      laststateMold = stateMold;
-      counterMold = 0;
-    }
-  }
-  if (stateMold == laststateMold) {
-    counterMold = 0;
-  }
-
-  if (stateLeader == HIGH || stateQc == HIGH || stateMesin == HIGH || stateMold == HIGH) {
-    unsigned long blinkMillis = millis();
-    if (blinkMillis - previousBlink >= 500) {
-      // Save the last time the LED was toggled
-      previousBlink = blinkMillis;
-
-      // If the LED is off, turn it on, and vice versa
-      ledState = !ledState;
-      digitalWrite(LED_BUILTIN, ledState);
-    }
-  } else {
-    digitalWrite(LED_BUILTIN, LOW);
-    ledState = LOW;  // Reset the LED state
-  }
-
-  if (sendAndon == 1) {
-    unixTime = time(nullptr);
-    needResponse = true;
-    sendAndonData();
-  }
-}
-
-// CHECK TIME FOR CHECK FIRMWARE UPDATE
-void timeToCheck() {
-  time_t unix = time(nullptr);
-  unix += timeZone;
-  gmtime_r(&unix, &timeinfo);
-  int currentDay = timeinfo.tm_wday;   // tm_wday: 0=Sunday, 1=Monday, ..., 6=Saturday
-  int currentHour = timeinfo.tm_hour;  // Getting current Hour
-  int currentMin = timeinfo.tm_min;    // Getting current Minute
-
-  // Monday - Friday
-  if (currentDay >= 1 && currentDay <= 5) {
-    // 09:00 - 15:00
-    if (currentHour >= 9 && currentHour <= 15) {
-      // Boolean 'is_update' to check if device already updated today
-      if (is_update == false) {
-        // Capture second from last Inject activity (startIdle)
-        int idleSeconds = (millis() - startIdle) / 1000;
-        // Idle for 600 seconds (10 minutes)
-        if (idleSeconds >= 600) {
-          deviceStatus = STATUS_IDLE;
-          checkFirmwareUpdate();
-        }
-      }
-    }
-  }
-  // Reset 'is_update' at beginning of the day to check if in that day there is an firmware update
-  if (currentHour == 0) {
-    is_update = false;
-  }
-}
-
-// CHECK FIRMWARE UPDATE
-void checkFirmwareUpdate() {
-  WiFiClientSecure updateClient;
-  updateClient.setInsecure();
-  // updateClient.setBufferSizes(512, 512);
-
-  HTTPClient httpClient;
-  httpClient.begin(updateClient, versionUrl);
-
-  Serial.println("[SYSTEM] Checking for new Firmware..");
-
-  int httpCode = httpClient.GET();
-  if (httpCode == HTTP_CODE_OK) {
-    String latestVersion = httpClient.getString();
-    latestVersion.trim();
-    Serial.printf("[SYSTEM] Current version: %s\n", versionNum);
-    Serial.printf("[SYSTEM] Latest version: %s\n", latestVersion);
-    httpClient.end();
-    if (versionNum != latestVersion) {
-      Serial.println("[SYSTEM] New firmware available. Updating...");
-      t_httpUpdate_return ret = ESPhttpUpdate.update(updateClient, firmwareUrl);
-
-      if (ret != HTTP_UPDATE_OK) {
-        Serial.printf("[SYSTEM] Update failed (%d): %s\n", ESPhttpUpdate.getLastError(), ESPhttpUpdate.getLastErrorString().c_str());
-      } else {
-        Serial.println("[SYSTEM] Firmware update completed.");
-      }
-    } else {
-      Serial.println("[SYSTEM] Firmware is up to date.");
-      // To prevent http requesting the rest of the day
-      is_update = true;
-    }
-  } else {
-    Serial.printf("[SYSTEM] Failed to check for updates (%d)\n", httpCode);
-  }
-}
-
-void publishData(const char* payload, RequestType type = REQ_NEW) {
-  StaticJsonDocument<256> doc;
-  DeserializationError error = deserializeJson(doc, payload);
-
-  unsigned long time = doc["time"];
-  if (!WiFi.isConnected() || wiFiConnected == false || !mqttClient.connected() || mqttConnected == false) {
-    Serial.println("[SYSTEM] Publish gagal, koneksi tidak terhubung");
-    if (needResponse == true){
-      Serial.println("[SYSTEM] Menyimpan pesan");
-      saveDataToFile(payload);
-    }
-    return;
-  }
-
-  if (mqttClient.publish(pubTopic, payload)) {
-    Serial.print("[MQTT] Publish: ");
+  doc["value"] = value;
+  doc["time"] = static_cast<uint32_t>(time(nullptr));
+  doc["version"] = "1.0.0";
+  doc["ssid"] = WiFi.SSID();
+
+  char payload[192];
+  serializeJson(doc, payload, sizeof(payload));
+  bool published = mqttClient.publish(mqttPublishTopic, payload, true);
+  if (published) {
+    Serial.print("[MQTT] Status: ");
     Serial.println(payload);
-    if (needResponse == true){
-      addRequest(time, payload, type);
-    }
-  } else {
-    Serial.println("[MQTT] Publish gagal");
-    if (needResponse == true){
-      Serial.println("[MQTT] Menyimpan pesan");
-      saveDataToFile(payload);
-    }
+  }
+  return published;
+}
+
+void publishHeartbeat() {
+  if (!mqttClient.connected() || !ntpSynchronized ||
+      millis() - lastHeartbeatAt < HEARTBEAT_INTERVAL_MS) return;
+
+  lastHeartbeatAt = millis();
+  publishStatus("idle");
+}
+
+void loadPendingAndonEvents() {
+  for (AndonInput& input : andonInputs) {
+    char key[16];
+    snprintf(key, sizeof(key), "%s_pending", input.action);
+    input.pending = wifiPreferences.getBool(key, false);
+    snprintf(key, sizeof(key), "%s_button", input.action);
+    input.pendingButton = wifiPreferences.getBool(key, false);
+    snprintf(key, sizeof(key), "%s_time", input.action);
+    input.pendingTime = wifiPreferences.getUInt(key, 0);
   }
 }
 
-//===============================================================================
+void savePendingAndonEvent(AndonInput& input, bool buttonValue) {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return;
 
-void readDataFromFile() {
+  input.pending = true;
+  input.pendingButton = buttonValue;
+  input.pendingTime = static_cast<uint32_t>(now);
+  input.lastPublishAttempt = 0;
 
-  char line[256];
+  char key[16];
+  snprintf(key, sizeof(key), "%s_button", input.action);
+  wifiPreferences.putBool(key, input.pendingButton);
+  snprintf(key, sizeof(key), "%s_time", input.action);
+  wifiPreferences.putUInt(key, input.pendingTime);
+  snprintf(key, sizeof(key), "%s_pending", input.action);
+  wifiPreferences.putBool(key, true);
 
-  // ======================================================
-  // =============== SHOOT FILE ===========================
-  // ======================================================
-  File shootFile = SPIFFS.open("/down.txt", "r");
-  if (shootFile) {
-
-    Serial.println("read shoot");
-
-    DynamicJsonDocument shootDoc(12000);   // gunakan heap
-    shootDoc["action"] = "shoot-file";
-    shootDoc["id"] = deviceId;
-    shootDoc["time"] = time(nullptr);
-    JsonArray shootArray = shootDoc.createNestedArray("data");
-
-    while (shootFile.available()) {
-
-      int len = shootFile.readBytesUntil('\n', line, sizeof(line)-1);
-      line[len] = '\0';
-      if (len <= 0) continue;
-
-      char *commaPos = strchr(line, ',');
-      if (!commaPos) continue;
-
-      *commaPos = '\0';
-
-      int cycleTime = atoi(line);
-      unsigned long time = strtoul(commaPos + 1, NULL, 10);
-
-      JsonObject obj = shootArray.createNestedObject();
-      obj["id"]        = deviceId;
-      obj["cycletime"] = cycleTime;
-      obj["ip"]        = ipAddress;
-      obj["time"]      = time;
-    }
-
-    shootFile.close();
-
-    size_t size = measureJson(shootDoc) + 20;
-    char *buffer = (char*) malloc(size);
-    
-    if (buffer) {
-      serializeJson(shootDoc, buffer, size);
-      Serial.println("kirimshootfile");
-      publishData(buffer, REQ_SHOOT_FILE);
-      free(buffer);
-    }
-  } else {
-    Serial.println("Tidak ada shootfile");
-  }
-
-
-
-  // ======================================================
-  // =============== ANDON FILE ===========================
-  // ======================================================
-  // File andonFile = SPIFFS.open("/andon.txt", "r");
-  // if (andonFile) {
-
-  //   Serial.println("read andon");
-
-  //   DynamicJsonDocument andonDoc(12000);
-  //   andonDoc["action"] = "andon-file";
-  //   andonDoc["id"] = deviceId;
-  //   andonDoc["time"] = time(nullptr);
-  //   JsonArray andonArray = andonDoc.createNestedArray("data");
-
-  //   while (andonFile.available()) {
-
-  //     int len = andonFile.readBytesUntil('\n', line, sizeof(line)-1);
-  //     line[len] = '\0';
-  //     if (len <= 0) continue;
-
-  //     DynamicJsonDocument temp(1024);
-
-  //     DeserializationError err = deserializeJson(temp, line);
-  //     if (err) continue;
-
-  //     andonArray.add(temp.as<JsonObject>());
-  //   }
-
-  //   andonFile.close();
-
-  //   size_t size = measureJson(andonDoc) + 20;
-  //   char *buffer = (char*) malloc(size);
-
-  //   if (buffer) {
-  //     serializeJson(andonDoc, buffer, size);
-  //     Serial.println("kirimandonfile");
-  //     publishData(buffer, REQ_ANDON_FILE);
-  //     free(buffer);
-  //   }
-  // } else {
-  //   Serial.println("Tidak ada andonfile");
-  // }
-
-  savingDataToFile = false;
+  Serial.print("[ANDON] Status terakhir disimpan: ");
+  Serial.println(input.action);
 }
 
-//===============================================================================
+void clearPendingAndonEvent(AndonInput& input) {
+  input.pending = false;
+  char key[16];
+  snprintf(key, sizeof(key), "%s_pending", input.action);
+  wifiPreferences.putBool(key, false);
+}
 
-void saveDataToFile(const char* payload) {
+void flushPendingAndonEvents() {
+  if (!ntpSynchronized || !mqttClient.connected() || cycleBatchAwaitingAck) return;
+
+  if (andonInFlightIndex >= 0) {
+    AndonInput& inFlight = andonInputs[andonInFlightIndex];
+    if (inFlight.pending && millis() - inFlight.lastPublishAttempt < ANDON_RETRY_INTERVAL_MS) return;
+    andonInFlightIndex = -1;
+  }
+
+  for (size_t i = 0; i < sizeof(andonInputs) / sizeof(andonInputs[0]); i++) {
+    AndonInput& input = andonInputs[i];
+    if (!input.pending) continue;
+    if (input.lastPublishAttempt != 0 &&
+        millis() - input.lastPublishAttempt < ANDON_RETRY_INTERVAL_MS) return;
+    input.lastPublishAttempt = millis();
+
+    StaticJsonDocument<256> doc;
+    doc["action"] = input.action;
+    doc["id"] = deviceId;
+    doc["button"] = input.pendingButton ? 1 : 0;
+    doc["ip"] = WiFi.localIP().toString();
+    doc["time"] = input.pendingTime;
+
+    char payload[256];
+    size_t payloadLength = serializeJson(doc, payload, sizeof(payload));
+    if (payloadLength > 0 && mqttClient.publish(mqttPublishTopic, payload)) {
+      andonInFlightIndex = static_cast<int8_t>(i);
+      Serial.print("[ANDON] Terkirim, menunggu konfirmasi: ");
+      Serial.println(payload);
+    } else {
+      Serial.print("[ANDON] Gagal publish, tetap di antrean: ");
+      Serial.println(input.action);
+    }
+    return;
+  }
+}
+
+void handleMqttMessage(char* topic, byte* payload, unsigned int length) {
   StaticJsonDocument<256> doc;
-  
-  DeserializationError error = deserializeJson(doc, payload);
+  DeserializationError error = deserializeJson(doc, payload, length);
   if (error) {
-    Serial.print("Gagal parse JSON: ");
-    Serial.println(error.f_str());
+    Serial.print("[MQTT] JSON tidak valid: ");
+    Serial.println(error.c_str());
     return;
   }
 
   const char* action = doc["action"] | "";
+  if (strcmp(action, "status") == 0) {
+    uint32_t responseId = doc["id"] | 0;
+    const char* value = doc["value"] | "";
+    bool success = strcmp(value, "success") == 0;
 
-  // ======================================================
-  // =============== SHOOT FILE ===========================
-  // ======================================================
-  if (strcmp(action, "shoot") == 0) {
-
-    int cyc = doc["cyc"].as<int>();
-
-    // time HARUS unsigned long
-    unsigned long time = doc["time"].as<unsigned long>();
-
-    File shootFile = SPIFFS.open("/down.txt", "a");
-    if (!shootFile) {
-      Serial.println("Failed to open file for writing");
-      return;
-    }
-
-    // simpan data
-    shootFile.printf("%d, %lu\n", cyc, time);
-
-    shootFile.close();
-  }
-
-  // ======================================================
-  // =============== ANDON FILE ===========================
-  // ======================================================
-  // else {
-
-  //   File andonFile = SPIFFS.open("/andon.txt", "a");
-  //   if (!andonFile) {
-  //     Serial.println("Failed to open file for writing");
-  //     return;
-  //   }
-
-  //   // Hindari karakter CR/LF ganda, simpan bersih
-  //   andonFile.print(payload);
-  //   andonFile.print("\n");
-
-  //   andonFile.close();
-  // }
-
-  // set flag
-  savingDataToFile = true;
-}
-
-
-// JSON DATA
-void sendShootData() {
-  StaticJsonDocument<256> doc;
-
-  doc["action"] = "shoot";
-  doc["id"] = deviceId;
-  doc["name"] = deviceName;
-  doc["cla"] = staCla;
-  doc["inj"] = staInj;
-  doc["cyc"] = cycleTime;
-  doc["shoot"] = shoot;
-  doc["ip"] = ipAddress;
-  doc["time"] = unixTime;
-  doc["startTime"] = startTime;
-  doc["version"] = versionNum;
-  
-  char jsonBuffer[256];
-  size_t len = serializeJson(doc, jsonBuffer);
-  publishData(jsonBuffer);
-  needResponse = false;
-  sendData = false;
-}
-
-void sendAndonData() {
-  StaticJsonDocument<256> doc;
-
-  doc["action"] = andonAction[andonType];
-  doc["id"] = deviceId;
-  doc["button"] = buttonValue ? 1 : 0;
-  doc["ip"] = ipAddress;
-  doc["time"] = unixTime;
-
-  char jsonBuffer[256];
-  size_t len = serializeJson(doc, jsonBuffer);
-
-  publishData(jsonBuffer);
-  needResponse = false;
-  sendAndon = 0;
-}
-
-void sendStatusData() {
-  StaticJsonDocument<256> doc;
-
-  doc["action"] = "status";
-  doc["id"] = deviceId;
-  doc["name"] = deviceName;
-  doc["value"] = statusText[deviceStatus];
-  doc["time"] = time(nullptr);
-  doc["version"] = versionNum;
-  doc["ssid"] = WiFi.SSID();
-
-  char jsonBuffer[256];
-  size_t len = serializeJson(doc, jsonBuffer);
-
-  mqttClient.publish(pubTopic, jsonBuffer, true);
-}
-
-void addRequest(unsigned long time, const char* payload, RequestType type) {
-  for (int i = 0; i < MAX_REQUESTS; i++) {
-    if (!requests[i].waiting) {
-      requests[i].id = time;
-      requests[i].payload = String(payload);
-      requests[i].timeSent = millis();
-      requests[i].waiting = true;
-      requests[i].type = type;
-      return;
-    }
-  }
-  Serial.println("Request queue penuh!");
-}
-
-void clearRequest(unsigned long id) {
-  for (int i = 0; i < MAX_REQUESTS; i++) {
-    if (requests[i].waiting && requests[i].id == id) {
-      requests[i].waiting = false;
-      return;
-    }
-  }
-}
-
-void checkRequestTimeouts() {
-  for (int i = 0; i < MAX_REQUESTS; i++) {
-    if (requests[i].waiting && millis() - requests[i].timeSent > REQUEST_TIMEOUT) {
-      Serial.printf("Request ID %d timeout!\n", requests[i].id);
-      if (requests[i].type == REQ_NEW) {
-        saveDataToFile(requests[i].payload.c_str());
+    if (cycleBatchAwaitingAck && responseId == cycleBatchId) {
+      if (success) {
+        cycleAckOffset = cycleBatchEndOffset;
+        wifiPreferences.putULong64("cycleAck", cycleAckOffset);
+        cycleBatchAwaitingAck = false;
+        Serial.println("[MQTT] Batch siklus dikonfirmasi");
+        File queueFile = LittleFS.open(CYCLE_QUEUE_PATH, "r");
+        if (queueFile && cycleAckOffset >= queueFile.size()) {
+          queueFile.close();
+          LittleFS.remove(CYCLE_QUEUE_PATH);
+          cycleAckOffset = 0;
+          wifiPreferences.putULong64("cycleAck", 0);
+        } else if (queueFile) {
+          queueFile.close();
+        }
+      } else {
+        cycleBatchAwaitingAck = false;
+        nextCyclePublishAt = millis() + 5000;
+        Serial.println("[MQTT] Batch siklus ditolak; akan dicoba ulang");
       }
-      clearRequest(requests[i].id);
     }
+
+    if (andonInFlightIndex >= 0) {
+      AndonInput& input = andonInputs[andonInFlightIndex];
+      if (input.pending && input.pendingTime == responseId) {
+        if (success) {
+          clearPendingAndonEvent(input);
+          Serial.print("[MQTT] Andon dikonfirmasi: ");
+          Serial.println(input.action);
+          andonInFlightIndex = -1;
+        } else {
+          input.lastPublishAttempt = millis() - ANDON_RETRY_INTERVAL_MS;
+          andonInFlightIndex = -1;
+        }
+      }
+    }
+    return;
+  }
+
+  if (strcmp(action, "power") == 0) {
+    const char* value = doc["value"] | "";
+    if (strcmp(value, "restart") == 0) {
+      publishStatus("restarting");
+      delay(300);
+      ESP.restart();
+    } else if (strcmp(value, "reset") == 0) {
+      publishStatus("resetting");
+      wifiPreferences.remove("ssid");
+      wifiPreferences.remove("password");
+      delay(300);
+      ESP.restart();
+    }
+    return;
+  }
+
+  if (strcmp(action, "wifi") == 0) {
+    JsonObjectConst wifi = doc["value"].as<JsonObjectConst>();
+    const char* ssid = wifi["ssid"] | "";
+    const char* password = wifi["password"] | "";
+    if (ssid[0] == '\0') {
+      Serial.println("[MQTT] Konfigurasi WiFi tidak valid");
+      return;
+    }
+
+    wifiPreferences.putString("ssid", ssid);
+    wifiPreferences.putString("password", password);
+    Serial.println("[MQTT] Konfigurasi WiFi disimpan, restart...");
+    delay(300);
+    ESP.restart();
   }
 }
 
-void loop() {
-  // Calling Cycletime capture proses
-  monitorCycleTime();
+void maintainMqttConnection() {
+  if (WiFi.status() != WL_CONNECTED || mqttClient.connected()) return;
+  if (millis() - mqttReconnectAt < 5000) return;
+  mqttReconnectAt = millis();
 
-  checkRequestTimeouts();
-
-  // Checking WiFi connection
-  if (!WiFi.isConnected()) {
-    // Disconnect from Wifi then try to reconnect
-    if (wiFiConnected == true) {
-      Serial.println("[SYSTEM] WiFi disconnected, reconnecting...");
-      wifiMillis = millis();
-      // WiFi.disconnect();
-      WiFi.begin();
-      digitalWrite(LED_BUILTIN, HIGH);
-      wiFiConnected = false;
-      mqttConnected = false;
-    }
-
-    if ((millis() - wifiMillis) / 1000 >= 300) {
-        Serial.println("[SYSTEM] WiFi disconnected too long");
-        Serial.println("[SYSTEM] Restarting ESP...");
-
-        delay(500);
-        ESP.restart();
+  Serial.println("[MQTT] Reconnecting...");
+  if (mqttClient.connect(deviceId, MQTT_USER, MQTT_PASSWORD,
+                         mqttPublishTopic, 1, true, "{\"action\":\"status\",\"value\":\"offline\"}")) {
+    Serial.println("[MQTT] Connected");
+    mqttClient.subscribe(mqttResponseTopic);
+    mqttClient.subscribe(MQTT_BROADCAST_TOPIC);
+    if (ntpSynchronized) {
+      lastHeartbeatAt = millis();
+      publishStatus("idle");
     }
   } else {
-    // WiFi succesfully connected/reconnected
-    if (wiFiConnected == false) {
-      wifiDownSecond = (millis() - wifiMillis) / 1000;  // Wifi Downtime in second
-      wifiDownMinute = wifiDownSecond / 60;             // Wifi Downtime in minute
-      digitalWrite(LED_BUILTIN, LOW);
-      delay(100);
-      ipAddress = WiFi.localIP().toString();
-      Serial.println("[SYSTEM] Connected to WiFi");
-      wiFiConnected = true;
-    }
-
-    if (!mqttClient.connected()) {
-      digitalWrite(LED_BUILTIN, HIGH);
-      reconnectMQTT();
-    }
-
-    mqttClient.loop();
-    server.handleClient();
-    ArduinoOTA.handle();
-
-    // Reading File if MQTT is connected and have saved file
-    if (savingDataToFile && mqttConnected){
-      Serial.println("bacafile");
-      readDataFromFile();
-    }
-
-    unsigned long currentStatusSeconds = millis() / 1000;
-    if (currentStatusSeconds - previousStatusSeconds >= 30) {
-      previousStatusSeconds = currentStatusSeconds;
-      sendStatusData();
-    }
-
-    unsigned long idleDuration = millis() - startIdle;
-    unsigned long idleSeconds = idleDuration / 1000;
-    if (idleSeconds >= timeToIdle) {
-      deviceStatus = STATUS_IDLE;
-    }
-
-    // Calling Andon proses and make delay for stabilization button input
-    unsigned long buttonMillis = millis();
-    if (buttonMillis - previousButtonMillis >= 250) {
-      previousButtonMillis = buttonMillis;
-      buttonAndon();
-    }
-
-    // Create Interval to run Check Update Firmware
-    unsigned long currentCheckSeconds = millis() / 1000;
-    if (currentCheckSeconds - previousCheckSeconds >= 300) {
-      previousCheckSeconds = currentCheckSeconds;
-      timeToCheck();
-    }
-
-  }
-
-  // Send data via websocket as JSON format
-  if (sendData == true) {
-    sendShootData();
+    Serial.print("[MQTT] Failed, rc=");
+    Serial.println(mqttClient.state());
   }
 }
 
-/*
-Update:
-Mengubah protokol komunikasi ke MQTT
-Tambah proses Request-Response untuk kehandalan
-*/
+void maintainTimeSync() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  time_t now = time(nullptr);
+  if (now >= 1700000000) {
+    if (!ntpSynchronized) Serial.println("[NTP] Waktu berhasil tersinkron");
+    ntpSynchronized = true;
+    return;
+  }
+
+  ntpSynchronized = false;
+  if (!timeSyncStarted || millis() - lastTimeSyncAttempt >= NTP_RETRY_INTERVAL_MS) {
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    timeSyncStarted = true;
+    lastTimeSyncAttempt = millis();
+    Serial.println("[NTP] Belum sinkron, mencoba lagi...");
+  }
+}
+
+bool saveCycleRecord(int cycletime, uint32_t recordTime) {
+  if (!cycleStorageReady) return false;
+  File queueFile = LittleFS.open(CYCLE_QUEUE_PATH, "a");
+  if (!queueFile) {
+    Serial.println("[FS] Gagal membuka antrean siklus");
+    return false;
+  }
+
+  size_t written = queueFile.printf("%d,%lu\n", cycletime, static_cast<unsigned long>(recordTime));
+  queueFile.flush();
+  queueFile.close();
+  if (written > 0) {
+    Serial.println("[FS] Siklus disimpan ke antrean");
+    return true;
+  } else {
+    Serial.println("[FS] Gagal menyimpan siklus");
+    return false;
+  }
+}
+
+void queueCurrentCycle() {
+  if (cycleTime <= 0 || previousInjectTime == 0 || lastHandledCycle == previousInjectTime) return;
+  time_t now = time(nullptr);
+  if (now < 1700000000) return;
+  if (saveCycleRecord(cycleTime, static_cast<uint32_t>(now))) {
+    lastHandledCycle = previousInjectTime;
+  }
+}
+
+void publishCycleQueue() {
+  if (!ntpSynchronized || !cycleStorageReady || !mqttClient.connected() ||
+      cycleBatchAwaitingAck || andonInFlightIndex >= 0 ||
+      static_cast<int32_t>(millis() - nextCyclePublishAt) < 0) return;
+
+  File queueFile = LittleFS.open(CYCLE_QUEUE_PATH, "r");
+  if (!queueFile) return;
+
+  uint64_t fileSize = queueFile.size();
+  if (cycleAckOffset >= fileSize) {
+    queueFile.close();
+    if (fileSize > 0 || cycleAckOffset > 0) {
+      LittleFS.remove(CYCLE_QUEUE_PATH);
+      cycleAckOffset = 0;
+      wifiPreferences.putULong64("cycleAck", 0);
+    }
+    return;
+  }
+  if (!queueFile.seek(cycleAckOffset)) {
+    queueFile.close();
+    Serial.println("[FS] Gagal membaca offset antrean siklus");
+    return;
+  }
+
+  StaticJsonDocument<1536> doc;
+  doc["action"] = "shoot-file";
+  doc["id"] = deviceId;
+  time_t now = time(nullptr);
+  doc["time"] = now >= 1700000000 ? static_cast<uint32_t>(now) : 0;
+  JsonArray data = doc.createNestedArray("data");
+  uint64_t batchEndOffset = cycleAckOffset;
+  char line[48];
+  uint8_t recordsAdded = 0;
+
+  while (queueFile.available() && recordsAdded < CYCLE_BATCH_SIZE) {
+    size_t length = queueFile.readBytesUntil('\n', line, sizeof(line) - 1);
+    line[length] = '\0';
+    batchEndOffset = queueFile.position();
+    if (length == 0) continue;
+
+    char* comma = strchr(line, ',');
+    if (!comma) continue;
+    *comma = '\0';
+    int cycletime = atoi(line);
+    uint32_t recordTime = strtoul(comma + 1, nullptr, 10);
+    if (cycletime <= 0) continue;
+
+    JsonObject record = data.createNestedObject();
+    record["id"] = deviceId;
+    record["cycletime"] = cycletime;
+    record["ip"] = WiFi.localIP().toString();
+    record["time"] = recordTime;
+    recordsAdded++;
+  }
+  queueFile.close();
+
+  if (recordsAdded == 0) return;
+  cycleBatchId = doc["time"].as<uint32_t>();
+  cycleBatchEndOffset = batchEndOffset;
+  char payload[1536];
+  size_t payloadLength = serializeJson(doc, payload, sizeof(payload));
+  if (payloadLength == 0 || doc.overflowed()) {
+    Serial.println("[MQTT] Batch siklus terlalu besar untuk dikirim");
+    nextCyclePublishAt = millis() + CYCLE_RETRY_INTERVAL_MS;
+    return;
+  }
+
+  if (mqttClient.publish(mqttPublishTopic, payload)) {
+    cycleBatchAwaitingAck = true;
+    nextCyclePublishAt = millis() + CYCLE_RETRY_INTERVAL_MS;
+    Serial.print("[MQTT] Batch siklus dikirim, menunggu konfirmasi: ");
+    Serial.println(cycleBatchId);
+  } else {
+    nextCyclePublishAt = millis() + CYCLE_RETRY_INTERVAL_MS;
+    Serial.println("[MQTT] Gagal mengirim batch siklus; data tetap di antrean");
+  }
+}
+
+void publishAndonEvent(AndonInput& input, bool active) {
+  savePendingAndonEvent(input, active);
+}
+
+void readAndonInputs() {
+  for (AndonInput& input : andonInputs) {
+    bool rawState = digitalRead(input.pin);
+    if (rawState != input.lastRawState) {
+      input.lastRawState = rawState;
+      input.rawChangedAt = millis();
+    }
+
+    if (rawState != input.stableState &&
+        millis() - input.rawChangedAt >= ANDON_DEBOUNCE_MS) {
+      input.stableState = rawState;
+      publishAndonEvent(input, input.stableState == HIGH);
+    }
+  }
+}
+
+// ========================================
+// READ MACHINE SIGNAL
+// ========================================
+void readMachineSignal() {
+
+  // Baca input sensor
+  bool clampState = digitalRead(PIN_CLAMP);
+  bool injectState = digitalRead(PIN_INJECT);
+
+  // Deteksi Inject rising/falling transition
+  bool injectTriggered =
+    (previousInjectState == HIGH &&
+     injectState == LOW);
+
+  if (injectTriggered) {
+
+    // Validasi Clamp
+    if (clampState == SENSOR_ACTIVE) {
+
+      unsigned long currentTime = millis();
+
+      Serial.println("Inject DETECTED - Clamp ACTIVE");
+
+      if (hasPreviousInject) {
+
+        unsigned long elapsedTime =
+          currentTime - previousInjectTime;
+
+        cycleTime = elapsedTime / 1000;
+
+        Serial.print("Cycle Time: ");
+        Serial.print(cycleTime);
+        Serial.println(" seconds");
+
+      } else {
+
+        Serial.println("First valid Inject - Waiting next cycle");
+
+        hasPreviousInject = true;
+      }
+
+      // Simpan waktu Inject valid
+      previousInjectTime = currentTime;
+
+    } else {
+
+      Serial.println("Inject IGNORED - Clamp NOT ACTIVE");
+    }
+  }
+
+  // Simpan status Inject sebelumnya
+  previousInjectState = injectState;
+}
+
+// ========================================
+// MAIN LOOP
+// ========================================
+void loop() {
+
+  processWifiPortalTimeout();
+
+  maintainTimeSync();
+
+  if (configPortalActive) {
+    configDns.processNextRequest();
+    configServer.handleClient();
+  }
+
+  maintainMqttConnection();
+  mqttClient.loop();
+  publishHeartbeat();
+  digitalWrite(15, (WiFi.status() == WL_CONNECTED && mqttClient.connected()) ? HIGH : LOW);
+
+  if (ntpSynchronized) {
+    readMachineSignal();
+    readAndonInputs();
+    queueCurrentCycle();
+    flushPendingAndonEvents();
+  }
+  if (cycleBatchAwaitingAck && static_cast<int32_t>(millis() - nextCyclePublishAt) >= 0) {
+    cycleBatchAwaitingAck = false;
+    Serial.println("[MQTT] Konfirmasi timeout; kirim ulang batch siklus");
+  }
+  if (mqttClient.connected() && !cycleBatchAwaitingAck &&
+      static_cast<int32_t>(millis() - nextCyclePublishAt) >= 0) {
+    publishCycleQueue();
+  }
+
+}
