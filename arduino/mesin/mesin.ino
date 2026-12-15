@@ -5,12 +5,17 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <esp_wifi.h>
 #include <time.h>
 #include <string.h>
+#include <ctype.h>
 
 void handleMqttMessage(char* topic, byte* payload, unsigned int length);
 
@@ -19,6 +24,9 @@ const char* WIFI_SSID = "";
 const char* WIFI_PASSWORD = "";
 char deviceId[33] = "MESIN-01";
 char deviceName[51] = "Mesin";
+const char* CURRENT_FIRMWARE_VERSION = "4.2.0";
+const char* FIRMWARE_VERSION_URL = "https://apik.adyawinsa.com/smsd/api/update-arduino/version.txt";
+const char* FIRMWARE_BINARY_URL = "https://apik.adyawinsa.com/smsd/api/update-arduino/firmware.bin";
 
 // Konfigurasi MQTT mengikuti mesin_4.2.0.ino
 const char* MQTT_HOST = "192.168.3.6";
@@ -39,16 +47,25 @@ bool configPortalActive = false;
 String configPortalSsid;
 bool hasSavedWifiCredentials = false;
 bool wifiRetryAfterPortal = false;
+bool wifiDirectRecoveryActive = false;
+bool wifiRestartedAfterFailure = false;
+bool portalRetryDisabled = false;
 unsigned long configPortalStartedAt = 0;
 unsigned long wifiRetryStartedAt = 0;
+unsigned long wifiDirectRecoveryStartedAt = 0;
+unsigned long wifiDirectLastAttemptAt = 0;
 const unsigned long CONFIG_PORTAL_TIMEOUT_MS = 120000;
 const unsigned long WIFI_RETRY_TIMEOUT_MS = 15000;
+const unsigned long WIFI_DIRECT_RETRY_WINDOW_MS = 60000;
+const unsigned long WIFI_DIRECT_RETRY_INTERVAL_MS = 5000;
 const char* CYCLE_QUEUE_PATH = "/cycles.csv";
 const uint8_t CYCLE_BATCH_SIZE = 5;
 const unsigned long CYCLE_RETRY_INTERVAL_MS = 30000;
 const unsigned long HEARTBEAT_INTERVAL_MS = 30000;
+const unsigned long MACHINE_IDLE_TIMEOUT_MS = 300000;
 bool cycleStorageReady = false;
 bool cycleBatchAwaitingAck = false;
+bool cycleBatchFromQueue = false;
 bool timeSyncStarted = false;
 bool ntpSynchronized = false;
 unsigned long lastTimeSyncAttempt = 0;
@@ -60,12 +77,23 @@ unsigned long cycleBatchId = 0;
 unsigned long nextCyclePublishAt = 0;
 uint64_t cycleAckOffset = 0;
 uint64_t cycleBatchEndOffset = 0;
+int pendingCycleTime = 0;
+uint32_t pendingCycleRecordTime = 0;
 int8_t andonInFlightIndex = -1;
+bool bootUpdateCheckDone = false;
+unsigned long lastUpdateScheduleCheck = 0;
+unsigned long lastMachineActivityAt = 0;
+bool hasValidInject = false;
 
 void startConfigPortal();
 void handleConfigPage();
+void redirectToConfigPortal();
 void handleConfigSave();
+void handlePortalRssi();
 void maintainTimeSync();
+void maintainWifiConnection();
+void maintainFirmwareUpdate();
+void checkFirmwareUpdate();
 void loadPendingAndonEvents();
 void flushPendingAndonEvents();
 
@@ -81,13 +109,18 @@ PubSubClient mqttClient(mqttNetworkClient);
 #define ANDON_DEBOUNCE_MS 3000
 
 #define SENSOR_ACTIVE LOW
+#define MACHINE_SIGNAL_DEBOUNCE_MS 25
 
 // Variabel pembacaan sensor
 bool previousInjectState = HIGH;
-bool hasPreviousInject = false;
-
-// Variabel perhitungan waktu
-unsigned long previousInjectTime = 0;
+bool injectRawState = HIGH;
+bool clampStableState = HIGH;
+bool clampRawState = HIGH;
+unsigned long injectRawChangedAt = 0;
+unsigned long clampRawChangedAt = 0;
+uint32_t previousInjectEpoch = 0;
+uint32_t machineStartEpoch = 0;
+uint32_t shootCount = 0;
 int cycleTime = 0;
 
 struct AndonInput {
@@ -114,9 +147,12 @@ AndonInput andonInputs[] = {
 // ========================================
 void setup() {
   Serial.begin(115200);
-  delay(1000);
+  delay(2000);
   pinMode(PIN_CLAMP, INPUT_PULLUP);
   pinMode(PIN_INJECT, INPUT_PULLUP);
+  clampStableState = clampRawState = digitalRead(PIN_CLAMP);
+  previousInjectState = injectRawState = digitalRead(PIN_INJECT);
+  clampRawChangedAt = injectRawChangedAt = millis();
   for (AndonInput& input : andonInputs) {
     pinMode(input.pin, INPUT);
     input.stableState = digitalRead(input.pin);
@@ -126,8 +162,10 @@ void setup() {
 
   Serial.println();
   digitalWrite(15, LOW);
+  lastMachineActivityAt = millis();
 
   wifiPreferences.begin("wifi-config", false);
+  previousInjectEpoch = wifiPreferences.getUInt("lastInjectEpoch", 0);
 
   bool filesystemWasInitialized = wifiPreferences.getBool("fsReady", false);
   cycleStorageReady = LittleFS.begin(false);
@@ -145,6 +183,8 @@ void setup() {
   configuredSsid = wifiPreferences.getString("ssid", WIFI_SSID);
   configuredWifiPassword = wifiPreferences.getString("password", WIFI_PASSWORD);
   hasSavedWifiCredentials = configuredSsid.length() > 0;
+  wifiRestartedAfterFailure = wifiPreferences.getBool("wifiRecoveryRestart", false);
+  portalRetryDisabled = wifiRestartedAfterFailure;
   String storedDeviceId = wifiPreferences.getString("deviceId", deviceId);
   storedDeviceId.trim();
   if (storedDeviceId.length() > 0 && storedDeviceId.length() < sizeof(deviceId)) {
@@ -181,6 +221,9 @@ void setup() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
+    wifiRestartedAfterFailure = false;
+    portalRetryDisabled = false;
+    wifiPreferences.putBool("wifiRecoveryRestart", false);
     Serial.print("[WiFi] Terhubung, IP: ");
     Serial.println(WiFi.localIP());
     maintainTimeSync();
@@ -196,8 +239,23 @@ void startConfigPortal() {
   configPortalActive = true;
   configPortalStartedAt = millis();
   WiFi.mode(WIFI_AP_STA);
+  IPAddress portalIp(192, 168, 4, 1);
+  IPAddress portalSubnet(255, 255, 255, 0);
+  WiFi.softAPConfig(portalIp, portalIp, portalSubnet);
+  String wifiMac = WiFi.macAddress();
+  String compactMac;
+  for (size_t i = 0; i < wifiMac.length(); i++) {
+    char c = wifiMac[i];
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
+      compactMac += static_cast<char>(toupper(c));
+    }
+  }
   char macSuffix[7];
-  snprintf(macSuffix, sizeof(macSuffix), "%06X", static_cast<uint32_t>(ESP.getEfuseMac()) & 0xFFFFFF);
+  if (compactMac.length() >= 6) {
+    compactMac.substring(compactMac.length() - 6).toCharArray(macSuffix, sizeof(macSuffix));
+  } else {
+    strcpy(macSuffix, "000000");
+  }
   configPortalSsid = "ESP-";
   configPortalSsid += macSuffix;
   WiFi.softAP(configPortalSsid.c_str());
@@ -205,7 +263,15 @@ void startConfigPortal() {
 
   configServer.on("/", HTTP_GET, handleConfigPage);
   configServer.on("/save", HTTP_POST, handleConfigSave);
-  configServer.onNotFound(handleConfigPage);
+  configServer.on("/rssi", HTTP_GET, handlePortalRssi);
+  configServer.on("/generate_204", HTTP_GET, redirectToConfigPortal);
+  configServer.on("/gen_204", HTTP_GET, redirectToConfigPortal);
+  configServer.on("/hotspot-detect.html", HTTP_GET, redirectToConfigPortal);
+  configServer.on("/library/test/success.html", HTTP_GET, redirectToConfigPortal);
+  configServer.on("/connecttest.txt", HTTP_GET, redirectToConfigPortal);
+  configServer.on("/redirect", HTTP_GET, redirectToConfigPortal);
+  configServer.on("/ncsi.txt", HTTP_GET, redirectToConfigPortal);
+  configServer.onNotFound(redirectToConfigPortal);
   configServer.begin();
 
   Serial.println("[WiFi] Portal konfigurasi aktif");
@@ -215,8 +281,14 @@ void startConfigPortal() {
   Serial.println(WiFi.softAPIP());
 }
 
+void redirectToConfigPortal() {
+  configServer.sendHeader("Location", "http://192.168.4.1/", true);
+  configServer.sendHeader("Cache-Control", "no-store");
+  configServer.send(302, "text/plain", "Redirecting to WiFi setup portal");
+}
+
 void processWifiPortalTimeout() {
-  if (configPortalActive && hasSavedWifiCredentials &&
+  if (configPortalActive && hasSavedWifiCredentials && !portalRetryDisabled &&
       millis() - configPortalStartedAt >= CONFIG_PORTAL_TIMEOUT_MS) {
     Serial.println("[WiFi] Portal timeout, mencoba ulang WiFi tersimpan...");
     configDns.stop();
@@ -236,10 +308,55 @@ void processWifiPortalTimeout() {
       wifiRetryAfterPortal = false;
       maintainTimeSync();
     } else if (millis() - wifiRetryStartedAt >= WIFI_RETRY_TIMEOUT_MS) {
-      Serial.println("[WiFi] WiFi masih gagal, membuka portal konfigurasi kembali...");
+      Serial.println("[WiFi] WiFi gagal setelah portal; restart sekali...");
       wifiRetryAfterPortal = false;
-      startConfigPortal();
+      wifiRestartedAfterFailure = true;
+      portalRetryDisabled = true;
+      wifiPreferences.putBool("wifiRecoveryRestart", true);
+      delay(500);
+      ESP.restart();
     }
+  }
+}
+
+void maintainWifiConnection() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiDirectRecoveryActive) {
+      Serial.print("[WiFi] Tersambung kembali, IP: ");
+      Serial.println(WiFi.localIP());
+      wifiDirectRecoveryActive = false;
+    }
+    if (wifiRestartedAfterFailure) {
+      wifiRestartedAfterFailure = false;
+      portalRetryDisabled = false;
+      wifiPreferences.putBool("wifiRecoveryRestart", false);
+    }
+    return;
+  }
+
+  if (!hasSavedWifiCredentials || configPortalActive || wifiRetryAfterPortal) return;
+
+  if (!wifiDirectRecoveryActive) {
+    Serial.println("[WiFi] Terputus; mencoba reconnect langsung selama 60 detik...");
+    mqttClient.disconnect();
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(configuredSsid.c_str(), configuredWifiPassword.c_str());
+    wifiDirectRecoveryActive = true;
+    wifiDirectRecoveryStartedAt = millis();
+    wifiDirectLastAttemptAt = millis();
+    return;
+  }
+
+  if (millis() - wifiDirectRecoveryStartedAt >= WIFI_DIRECT_RETRY_WINDOW_MS) {
+    Serial.println("[WiFi] Reconnect langsung timeout; membuka portal konfigurasi...");
+    wifiDirectRecoveryActive = false;
+    startConfigPortal();
+    return;
+  }
+
+  if (millis() - wifiDirectLastAttemptAt >= WIFI_DIRECT_RETRY_INTERVAL_MS) {
+    wifiDirectLastAttemptAt = millis();
+    WiFi.reconnect();
   }
 }
 
@@ -247,16 +364,43 @@ void handleConfigPage() {
   static const char page[] = R"HTML(
 <!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Konfigurasi WiFi Mesin</title>
-<style>body{font:16px Arial,sans-serif;max-width:420px;margin:40px auto;padding:0 18px;color:#222}input,button{box-sizing:border-box;width:100%;padding:12px;margin:8px 0}button{background:#1769aa;color:white;border:0;border-radius:4px}</style>
+<style>body{font:16px Arial,sans-serif;max-width:420px;margin:40px auto;padding:0 18px;color:#222}input,button{box-sizing:border-box;width:100%;padding:12px;margin:8px 0}button{background:#1769aa;color:white;border:0;border-radius:4px}.signal{margin:20px 0;padding:14px;background:#f2f5f8;border-radius:8px}progress{width:100%;height:22px}small{color:#555}</style>
 <h2>Konfigurasi WiFi Mesin</h2><form method="post" action="/save">
 <label>Nama WiFi (SSID)<input name="ssid" maxlength="32" required></label>
 <label>Password WiFi<input name="password" type="password" maxlength="63"></label>
 <br><hr><br>
 <label>ID Mesin<input name="deviceId" maxlength="32" required></label>
-<label>Device Name<input name="deviceName" maxlength="50" required></label>
-<button type="submit">Simpan dan sambungkan</button></form></html>
+<label>Nama Mesin<input name="deviceName" maxlength="50" required></label>
+<button type="submit">Simpan dan sambungkan</button></form>
+<section class="signal"><strong>Sinyal ke ESP</strong><p id="rssiText">Menunggu HP tersambung...</p><progress id="rssiProgress" max="100" value="0"></progress><small id="rssiHint">Dekatkan HP ke ESP untuk melihat perubahan sinyal.</small></section>
+<script>
+async function refreshRssi(){try{const response=await fetch('/rssi',{cache:'no-store'});const data=await response.json();const text=document.getElementById('rssiText');const progress=document.getElementById('rssiProgress');const hint=document.getElementById('rssiHint');if(!data.connected){text.textContent='HP belum tersambung ke access point ESP';progress.value=0;return;}text.textContent=data.rssi+' dBm · '+data.percent+'%';progress.value=data.percent;hint.textContent=data.rssi>=-55?'Sinyal kuat':data.rssi>=-70?'Sinyal sedang':'Sinyal lemah';}catch(error){document.getElementById('rssiText').textContent='Gagal membaca RSSI';}}
+refreshRssi();setInterval(refreshRssi,1000);
+</script></html>
 )HTML";
   configServer.send(200, "text/html; charset=utf-8", page);
+}
+
+void handlePortalRssi() {
+  wifi_sta_list_t stations = {};
+  esp_err_t result = esp_wifi_ap_get_sta_list(&stations);
+  configServer.sendHeader("Cache-Control", "no-store");
+
+  if (result != ESP_OK || stations.num == 0) {
+    configServer.send(200, "application/json", "{\"connected\":false,\"rssi\":0,\"percent\":0}");
+    return;
+  }
+
+  int rssi = -127;
+  for (int i = 0; i < stations.num; i++) {
+    if (stations.sta[i].rssi > rssi) rssi = stations.sta[i].rssi;
+  }
+  int percent = constrain(map(rssi, -100, -40, 0, 100), 0, 100);
+  char response[96];
+  snprintf(response, sizeof(response),
+           "{\"connected\":true,\"rssi\":%d,\"percent\":%d,\"clients\":%d}",
+           rssi, percent, stations.num);
+  configServer.send(200, "application/json", response);
 }
 
 void handleConfigSave() {
@@ -295,9 +439,10 @@ bool publishStatus(const char* value) {
   doc["action"] = "status";
   doc["id"] = deviceId;
   doc["name"] = deviceName;
+  doc["mac"] = WiFi.macAddress();
   doc["value"] = value;
   doc["time"] = static_cast<uint32_t>(time(nullptr));
-  doc["version"] = "1.0.0";
+  doc["version"] = CURRENT_FIRMWARE_VERSION;
   doc["ssid"] = WiFi.SSID();
 
   char payload[192];
@@ -315,7 +460,8 @@ void publishHeartbeat() {
       millis() - lastHeartbeatAt < HEARTBEAT_INTERVAL_MS) return;
 
   lastHeartbeatAt = millis();
-  publishStatus("idle");
+  bool running = hasValidInject && millis() - lastMachineActivityAt < MACHINE_IDLE_TIMEOUT_MS;
+  publishStatus(running ? "running" : "idle");
 }
 
 void loadPendingAndonEvents() {
@@ -412,24 +558,34 @@ void handleMqttMessage(char* topic, byte* payload, unsigned int length) {
 
     if (cycleBatchAwaitingAck && responseId == cycleBatchId) {
       if (success) {
-        cycleAckOffset = cycleBatchEndOffset;
-        wifiPreferences.putULong64("cycleAck", cycleAckOffset);
+        if (cycleBatchFromQueue) {
+          cycleAckOffset = cycleBatchEndOffset;
+          wifiPreferences.putULong64("cycleAck", cycleAckOffset);
+        }
         cycleBatchAwaitingAck = false;
-        Serial.println("[MQTT] Batch siklus dikonfirmasi");
-        File queueFile = LittleFS.open(CYCLE_QUEUE_PATH, "r");
-        if (queueFile && cycleAckOffset >= queueFile.size()) {
-          queueFile.close();
-          LittleFS.remove(CYCLE_QUEUE_PATH);
-          cycleAckOffset = 0;
-          wifiPreferences.putULong64("cycleAck", 0);
-        } else if (queueFile) {
-          queueFile.close();
+        if (cycleBatchFromQueue) {
+          Serial.println("[MQTT] Batch siklus dikonfirmasi");
+          File queueFile = LittleFS.open(CYCLE_QUEUE_PATH, "r");
+          if (queueFile && cycleAckOffset >= queueFile.size()) {
+            queueFile.close();
+            LittleFS.remove(CYCLE_QUEUE_PATH);
+            cycleAckOffset = 0;
+            wifiPreferences.putULong64("cycleAck", 0);
+          } else if (queueFile) {
+            queueFile.close();
+          }
+        } else {
+          Serial.println("[MQTT] Siklus valid dikonfirmasi");
         }
       } else {
         cycleBatchAwaitingAck = false;
         nextCyclePublishAt = millis() + 5000;
-        Serial.println("[MQTT] Batch siklus ditolak; akan dicoba ulang");
+        if (!cycleBatchFromQueue && saveCycleRecord(pendingCycleTime, pendingCycleRecordTime)) {
+          Serial.println("[MQTT] Siklus tanpa konfirmasi disimpan ke antrean");
+        }
+        Serial.println("[MQTT] Siklus ditolak; akan dicoba ulang dari antrean bila tersimpan");
       }
+      cycleBatchFromQueue = false;
     }
 
     if (andonInFlightIndex >= 0) {
@@ -495,7 +651,8 @@ void maintainMqttConnection() {
     mqttClient.subscribe(MQTT_BROADCAST_TOPIC);
     if (ntpSynchronized) {
       lastHeartbeatAt = millis();
-      publishStatus("idle");
+      bool running = hasValidInject && millis() - lastMachineActivityAt < MACHINE_IDLE_TIMEOUT_MS;
+      publishStatus(running ? "running" : "idle");
     }
   } else {
     Serial.print("[MQTT] Failed, rc=");
@@ -509,6 +666,7 @@ void maintainTimeSync() {
   time_t now = time(nullptr);
   if (now >= 1700000000) {
     if (!ntpSynchronized) Serial.println("[NTP] Waktu berhasil tersinkron");
+    if (machineStartEpoch == 0) machineStartEpoch = static_cast<uint32_t>(now);
     ntpSynchronized = true;
     return;
   }
@@ -519,6 +677,92 @@ void maintainTimeSync() {
     timeSyncStarted = true;
     lastTimeSyncAttempt = millis();
     Serial.println("[NTP] Belum sinkron, mencoba lagi...");
+  }
+}
+
+void checkFirmwareUpdate() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClientSecure updateClient;
+  updateClient.setInsecure();
+  updateClient.setTimeout(12000);
+
+  HTTPClient versionClient;
+  versionClient.setTimeout(12000);
+  if (!versionClient.begin(updateClient, FIRMWARE_VERSION_URL)) {
+    Serial.println("[UPDATE] Gagal membuka URL versi");
+    return;
+  }
+
+  Serial.println("[UPDATE] Memeriksa versi firmware...");
+  int httpCode = versionClient.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.printf("[UPDATE] Gagal membaca versi, HTTP %d\n", httpCode);
+    versionClient.end();
+    return;
+  }
+
+  String latestVersion = versionClient.getString();
+  latestVersion.trim();
+  versionClient.end();
+  if (latestVersion.length() == 0) {
+    Serial.println("[UPDATE] File versi kosong");
+    return;
+  }
+
+  Serial.printf("[UPDATE] Versi saat ini: %s, server: %s\n",
+                CURRENT_FIRMWARE_VERSION, latestVersion.c_str());
+  if (latestVersion == CURRENT_FIRMWARE_VERSION) {
+    Serial.println("[UPDATE] Firmware sudah terbaru");
+    return;
+  }
+
+  Serial.println("[UPDATE] Versi berbeda, mengunduh firmware...");
+  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.onStart([]() { Serial.println("[UPDATE] Proses update dimulai"); });
+  httpUpdate.onEnd([]() { Serial.println("[UPDATE] Update selesai, restart"); });
+  httpUpdate.onError([](int error) {
+    Serial.printf("[UPDATE] Update gagal, kode: %d\n", error);
+  });
+  httpUpdate.onProgress([](int current, int total) {
+    if (total > 0) {
+      Serial.printf("[UPDATE] Progress: %d%%\n", (current * 100) / total);
+    }
+  });
+
+  t_httpUpdate_return result = httpUpdate.update(
+    updateClient, FIRMWARE_BINARY_URL, CURRENT_FIRMWARE_VERSION);
+  if (result == HTTP_UPDATE_FAILED) {
+    Serial.printf("[UPDATE] Gagal (%d): %s\n", httpUpdate.getLastError(),
+                  httpUpdate.getLastErrorString().c_str());
+  } else if (result == HTTP_UPDATE_NO_UPDATES) {
+    Serial.println("[UPDATE] Server menyatakan tidak ada update");
+  } else if (result == HTTP_UPDATE_OK) {
+    Serial.println("[UPDATE] Firmware berhasil dipasang");
+  }
+}
+
+void maintainFirmwareUpdate() {
+  if (!ntpSynchronized || WiFi.status() != WL_CONNECTED) return;
+
+  if (!bootUpdateCheckDone) {
+    bootUpdateCheckDone = true;
+    lastUpdateScheduleCheck = millis();
+    checkFirmwareUpdate();
+    return;
+  }
+
+  if (millis() - lastUpdateScheduleCheck < 300000) return;
+  lastUpdateScheduleCheck = millis();
+
+  time_t localTime = time(nullptr) + 7 * 3600;
+  struct tm localTimeInfo;
+  gmtime_r(&localTime, &localTimeInfo);
+  bool weekday = localTimeInfo.tm_wday >= 1 && localTimeInfo.tm_wday <= 5;
+  bool workHours = localTimeInfo.tm_hour >= 9 && localTimeInfo.tm_hour <= 15;
+  bool machineIdle = millis() - lastMachineActivityAt >= 600000;
+  if (weekday && workHours && machineIdle) {
+    checkFirmwareUpdate();
   }
 }
 
@@ -542,13 +786,50 @@ bool saveCycleRecord(int cycletime, uint32_t recordTime) {
   }
 }
 
-void queueCurrentCycle() {
-  if (cycleTime <= 0 || previousInjectTime == 0 || lastHandledCycle == previousInjectTime) return;
-  time_t now = time(nullptr);
-  if (now < 1700000000) return;
-  if (saveCycleRecord(cycleTime, static_cast<uint32_t>(now))) {
-    lastHandledCycle = previousInjectTime;
+void publishCurrentCycle(int cycletime, uint32_t recordTime) {
+  if (cycletime <= 0) return;
+
+  // Keep the previous event before reusing the single in-flight slot.
+  if (cycleBatchAwaitingAck && !cycleBatchFromQueue) {
+    saveCycleRecord(pendingCycleTime, pendingCycleRecordTime);
+    cycleBatchAwaitingAck = false;
   }
+
+  if (!mqttClient.connected() || cycleBatchAwaitingAck) {
+    saveCycleRecord(cycletime, recordTime);
+    Serial.println("[MQTT] MQTT tidak siap; siklus disimpan ke antrean");
+    return;
+  }
+
+  StaticJsonDocument<384> doc;
+  doc["action"] = "shoot";
+  doc["id"] = deviceId;
+  doc["name"] = deviceName;
+  doc["cla"] = 1;
+  doc["inj"] = 1;
+  doc["cyc"] = cycletime;
+  doc["shoot"] = shootCount;
+  doc["ip"] = WiFi.localIP().toString();
+  doc["time"] = recordTime;
+  doc["startTime"] = machineStartEpoch;
+  doc["version"] = CURRENT_FIRMWARE_VERSION;
+
+  char payload[384];
+  size_t payloadLength = serializeJson(doc, payload, sizeof(payload));
+  if (payloadLength == 0 || doc.overflowed() || !mqttClient.publish(mqttPublishTopic, payload)) {
+    saveCycleRecord(cycletime, recordTime);
+    Serial.println("[MQTT] Publish siklus gagal; data disimpan ke antrean");
+    return;
+  }
+
+  pendingCycleTime = cycletime;
+  pendingCycleRecordTime = recordTime;
+  cycleBatchId = recordTime;
+  cycleBatchFromQueue = false;
+  cycleBatchAwaitingAck = true;
+  nextCyclePublishAt = millis() + CYCLE_RETRY_INTERVAL_MS;
+  Serial.print("[MQTT] Siklus valid dikirim, menunggu konfirmasi: ");
+  Serial.println(cycleBatchId);
 }
 
 void publishCycleQueue() {
@@ -620,6 +901,7 @@ void publishCycleQueue() {
 
   if (mqttClient.publish(mqttPublishTopic, payload)) {
     cycleBatchAwaitingAck = true;
+    cycleBatchFromQueue = true;
     nextCyclePublishAt = millis() + CYCLE_RETRY_INTERVAL_MS;
     Serial.print("[MQTT] Batch siklus dikirim, menunggu konfirmasi: ");
     Serial.println(cycleBatchId);
@@ -653,45 +935,64 @@ void readAndonInputs() {
 // READ MACHINE SIGNAL
 // ========================================
 void readMachineSignal() {
+  unsigned long now = millis();
+  bool clampReading = digitalRead(PIN_CLAMP);
+  bool injectReading = digitalRead(PIN_INJECT);
 
-  // Baca input sensor
-  bool clampState = digitalRead(PIN_CLAMP);
-  bool injectState = digitalRead(PIN_INJECT);
-
+  if (clampReading != clampRawState) {
+    clampRawState = clampReading;
+    clampRawChangedAt = now;
+  }
+  if (injectReading != injectRawState) {
+    injectRawState = injectReading;
+    injectRawChangedAt = now;
+  }
+  if (clampRawState != clampStableState &&
+      now - clampRawChangedAt >= MACHINE_SIGNAL_DEBOUNCE_MS) {
+    clampStableState = clampRawState;
+  }
   // Deteksi Inject rising/falling transition
   bool injectTriggered =
     (previousInjectState == HIGH &&
-     injectState == LOW);
+     injectRawState == LOW &&
+     now - injectRawChangedAt >= MACHINE_SIGNAL_DEBOUNCE_MS);
 
   if (injectTriggered) {
-
     // Validasi Clamp
-    if (clampState == SENSOR_ACTIVE) {
-
-      unsigned long currentTime = millis();
+    if (clampStableState == SENSOR_ACTIVE) {
 
       Serial.println("Inject DETECTED - Clamp ACTIVE");
-
-      if (hasPreviousInject) {
-
-        unsigned long elapsedTime =
-          currentTime - previousInjectTime;
-
-        cycleTime = elapsedTime / 1000;
-
-        Serial.print("Cycle Time: ");
-        Serial.print(cycleTime);
-        Serial.println(" seconds");
-
-      } else {
-
-        Serial.println("First valid Inject - Waiting next cycle");
-
-        hasPreviousInject = true;
+      bool wasRunning = hasValidInject &&
+                        millis() - lastMachineActivityAt < MACHINE_IDLE_TIMEOUT_MS;
+      lastMachineActivityAt = millis();
+      hasValidInject = true;
+      if (!wasRunning && publishStatus("running")) {
+        lastHeartbeatAt = millis();
       }
+      shootCount++;
+      time_t currentEpoch = time(nullptr);
+      if (currentEpoch >= 1700000000) {
+        uint32_t currentInjectEpoch = static_cast<uint32_t>(currentEpoch);
 
-      // Simpan waktu Inject valid
-      previousInjectTime = currentTime;
+        if (previousInjectEpoch > 0 && currentInjectEpoch >= previousInjectEpoch) {
+          cycleTime = currentInjectEpoch - previousInjectEpoch;
+
+          Serial.print("Cycle Time: ");
+          Serial.print(cycleTime);
+          Serial.println(" seconds");
+
+          if (cycleTime > 0) {
+            publishCurrentCycle(cycleTime, currentInjectEpoch);
+          }
+        } else {
+          Serial.println("First valid Inject - Waiting next cycle");
+        }
+
+        previousInjectEpoch = currentInjectEpoch;
+        wifiPreferences.putUInt("lastInjectEpoch", previousInjectEpoch);
+      } else {
+        Serial.println("[NTP] Waktu belum valid; waktu inject tidak dapat disimpan");
+      }
 
     } else {
 
@@ -700,7 +1001,10 @@ void readMachineSignal() {
   }
 
   // Simpan status Inject sebelumnya
-  previousInjectState = injectState;
+  if (injectRawState == previousInjectState ||
+      now - injectRawChangedAt >= MACHINE_SIGNAL_DEBOUNCE_MS) {
+    previousInjectState = injectRawState;
+  }
 }
 
 // ========================================
@@ -709,6 +1013,7 @@ void readMachineSignal() {
 void loop() {
 
   processWifiPortalTimeout();
+  maintainWifiConnection();
 
   maintainTimeSync();
 
@@ -725,16 +1030,20 @@ void loop() {
   if (ntpSynchronized) {
     readMachineSignal();
     readAndonInputs();
-    queueCurrentCycle();
     flushPendingAndonEvents();
   }
   if (cycleBatchAwaitingAck && static_cast<int32_t>(millis() - nextCyclePublishAt) >= 0) {
+    if (!cycleBatchFromQueue && saveCycleRecord(pendingCycleTime, pendingCycleRecordTime)) {
+      Serial.println("[MQTT] ACK timeout; siklus disimpan ke antrean lokal");
+    }
     cycleBatchAwaitingAck = false;
-    Serial.println("[MQTT] Konfirmasi timeout; kirim ulang batch siklus");
+    cycleBatchFromQueue = false;
+    Serial.println("[MQTT] Konfirmasi timeout");
   }
   if (mqttClient.connected() && !cycleBatchAwaitingAck &&
       static_cast<int32_t>(millis() - nextCyclePublishAt) >= 0) {
     publishCycleQueue();
   }
+  maintainFirmwareUpdate();
 
 }
